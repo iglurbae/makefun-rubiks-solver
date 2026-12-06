@@ -5,6 +5,13 @@
 // drives corner orientation, edge orientation and the UD-slice edges into the slice; phase 2
 // solves the remaining permutation with the 10 slice-preserving moves.
 //
+// v4 adds to v3: phase-2 states inside the pattern database are finished by exact
+// guided descent instead of IDA* search; candidate evaluation is charged to the node
+// budget and each phase-1 depth stops enumerating after a bounded number of candidates
+// reach the heap; and every cube is tried in six views - the two-phase decomposition
+// about each of the three axes (whole-cube rotations, derived geometrically from the
+// cubie tables), each also inverted - keeping the shortest solution found.
+//
 // v3 search strategy (v2 spent ~99% of its node budget re-enumerating phase-1 depths in
 // three separate passes and trying candidates in enumeration order, so doubling the budget
 // changed nothing):
@@ -20,17 +27,16 @@
 //   - phase 2 is guided by a pattern database of exact distances for every phase-2 state
 //     within 7 moves of solved (883k states, built by BFS at startup, custom hash table).
 //     States outside it have distance at least 8, which is itself a bound; states inside
-//     are solved by guided descent. The same bound strengthens each candidate's initial
-//     phase-2 lower bound;
+//     are solved by guided descent (v4). The same bound strengthens each candidate's
+//     initial phase-2 lower bound;
 //   - phase 1 gets the same treatment: a pattern database of exact phase-1 distances for
 //     every coordinate triple within 6 moves of the subgroup (1.14M triples) prunes the
 //     enumeration tree exactly in its last levels, where most nodes live.
-// The inverse cube is tried as a second view. Solving runs in two passes: every cube at
-// a small uniform budget first, then the cubes with the longest solutions again at a
-// larger budget. All budgets are node counts, never the clock, so two runs on the same
-// set write the same bytes. Every solution is verified against the cubie model before it
-// is written; a plain first-solution search is the fallback if improvement runs out of
-// budget.
+// Solving runs in two passes: every cube at a small uniform budget first, then the
+// cubes with the longest solutions again at a larger budget. All budgets are node
+// counts, never the clock, so two runs on the same set write the same bytes. Every
+// solution is verified against the cubie model before it is written; a plain
+// first-solution search is the fallback if improvement runs out of budget.
 //
 // I/O: reads /input/<id>/cube.txt (54-letter facelet string, faces U R F D L B) and writes
 // /output/<id>/solution.txt (space-separated moves, half-turn metric).
@@ -135,6 +141,64 @@ function fromFacelets(s) {
   }
   return c;
 }
+
+function toFacelets(c) {
+  const s = new Array(54);
+  for (let f = 0; f < 6; f++) s[9 * f + 4] = FACES[f];
+  for (let i = 0; i < 8; i++) {
+    const j = c.cp[i], o = c.co[i];
+    for (let k = 0; k < 3; k++) s[CORNER_FACELET[i][(o + k) % 3]] = CORNER_COLOR[j][k];
+  }
+  for (let i = 0; i < 12; i++) {
+    const j = c.ep[i], o = c.eo[i];
+    for (let k = 0; k < 2; k++) s[EDGE_FACELET[i][(o + k) % 2]] = EDGE_COLOR[j][k];
+  }
+  return s.join('');
+}
+
+// Whole-cube rotations, so the two-phase decomposition can be tried about each of the
+// three axes (the UD slice of the rotated cube is the FB or LR slice of the original).
+// Facelet geometry (cubie position + outward normal, x = R, y = U, z = F) is derived
+// from the cubie tables above; a rotation permutes facelets by rotating both.
+const CORNER_POS = [[1, 1, 1], [-1, 1, 1], [-1, 1, -1], [1, 1, -1], [1, -1, 1], [-1, -1, 1], [-1, -1, -1], [1, -1, -1]];
+const EDGE_POS = [[1, 1, 0], [0, 1, 1], [-1, 1, 0], [0, 1, -1], [1, -1, 0], [0, -1, 1], [-1, -1, 0], [0, -1, -1], [1, 0, 1], [-1, 0, 1], [-1, 0, -1], [1, 0, -1]];
+const FACE_NORMAL = { U: [0, 1, 0], R: [1, 0, 0], F: [0, 0, 1], D: [0, -1, 0], L: [-1, 0, 0], B: [0, 0, -1] };
+const FACELET_GEO = new Array(54);
+for (let i = 0; i < 8; i++) for (let k = 0; k < 3; k++) FACELET_GEO[CORNER_FACELET[i][k]] = { pos: CORNER_POS[i], n: FACE_NORMAL[CORNER_COLOR[i][k]] };
+for (let i = 0; i < 12; i++) for (let k = 0; k < 2; k++) FACELET_GEO[EDGE_FACELET[i][k]] = { pos: EDGE_POS[i], n: FACE_NORMAL[EDGE_COLOR[i][k]] };
+for (let f = 0; f < 6; f++) { const n = FACE_NORMAL[FACES[f]]; FACELET_GEO[9 * f + 4] = { pos: n, n }; }
+
+function makeRotation(rot) {
+  const byKey = new Map();
+  for (let f = 0; f < 54; f++) { const g = FACELET_GEO[f]; byKey.set(g.pos.join(',') + '|' + g.n.join(','), f); }
+  const perm = new Int8Array(54); // perm[f] = facelet the sticker at f moves to
+  for (let f = 0; f < 54; f++) {
+    const g = FACELET_GEO[f];
+    perm[f] = byKey.get(rot(g.pos).join(',') + '|' + rot(g.n).join(','));
+  }
+  // faceMap[rotatedFace] = originalFace: a turn of the rotated face is a turn of the
+  // original face the rotation carried there (proper rotations keep the direction).
+  const faceByNormal = new Map();
+  for (let f = 0; f < 6; f++) faceByNormal.set(FACE_NORMAL[FACES[f]].join(','), f);
+  const faceMap = new Array(6);
+  for (let f = 0; f < 6; f++) faceMap[faceByNormal.get(rot(FACE_NORMAL[FACES[f]]).join(','))] = f;
+  // colorMap[originalFace] = letter of the face that face's centre moved to; renaming
+  // colours by it puts the centres back in their standard places for fromFacelets.
+  const colorMap = new Array(6);
+  for (let f = 0; f < 6; f++) colorMap[f] = FACES[faceMap.indexOf(f)];
+  return { perm, faceMap, colorMap };
+}
+function rotateCubie(c, rotation) {
+  const s = toFacelets(c);
+  const t = new Array(54);
+  for (let f = 0; f < 54; f++) t[rotation.perm[f]] = rotation.colorMap[FACES.indexOf(s[f])];
+  return fromFacelets(t.join(''));
+}
+function unrotateMoves(moves, rotation) {
+  return moves.map((m) => rotation.faceMap[(m / 3) | 0] * 3 + (m % 3));
+}
+// The three axis choices: identity, F->U (about the R-L axis), R->U (about the F-B axis).
+const ROTATIONS = [null, makeRotation((v) => [v[0], v[2], -v[1]]), makeRotation((v) => [-v[1], v[0], v[2]])];
 
 // ---------------------------------------------------------------- coordinates
 const C = [];
@@ -348,8 +412,8 @@ function pdb1Insert(twist, flip, slice, dist) {
   }
 }
 function buildPdb1() {
-  const cap = 4194304; // 2^22 slots for ~1.14M states
-  pdb1Keys = new Float64Array(cap);
+  const cap = 4194304; // 2^22 slots for ~1.14M states (keys fit in 32 bits)
+  pdb1Keys = new Uint32Array(cap);
   pdb1Dist = new Uint8Array(cap);
   pdb1Mask = cap - 1;
   pdb1Insert(0, 0, SLICE_GOAL, 0);
@@ -420,11 +484,44 @@ for (let last = 0; last < 7; last++) {
 let nodesUsed = 0;
 let nodesLimit = 0;
 
+
+// Exact descent through the phase-2 pattern database: from a state whose exact distance
+// d (<= PDB_DEPTH) is known, repeatedly take the first move whose child has distance
+// d-1. Appends the moves to `path`; returns true iff the solved state is reached.
+// Deterministic (fixed move order) and cheap (<= PDB_DEPTH * 10 lookups), so it is not
+// charged against the node budget.
+function pdbDescent(cp, ep, sp, d, path) {
+  const cpm = cornerPermMove, epm = udEdgePermMove, spm = slicePermMove;
+  while (d > 0) {
+    const cp10 = cp * 10, ep10 = ep * 10, sp10 = sp * 10;
+    let moved = false;
+    for (let i = 0; i < 10; i++) {
+      const ncp = cpm[cp10 + i], nep = epm[ep10 + i], nsp = spm[sp10 + i];
+      if (pdbLookup(ncp, nep, nsp) === d - 1) {
+        path.push(P2_MOVES[i]);
+        cp = ncp; ep = nep; sp = nsp; d--;
+        moved = true;
+        break;
+      }
+    }
+    if (!moved) return false;
+  }
+  return cp === 0 && ep === 0 && sp === 0;
+}
+
 // Phase 2: IDA* over the 10 slice-preserving moves, limits from startLimit to maxDepth.
 // Returns the move list, or null (also null when the node budget runs out mid-search;
 // callers check nodesUsed against nodesLimit to tell a proven failure from a cut-off one).
+// A state inside the pattern database has a known exact distance: solve it by descent,
+// or fail at once (proven) when that distance exceeds maxDepth.
 function searchPhase2(cp, ep, sp, startLimit, maxDepth) {
-  for (let limit = startLimit; limit <= maxDepth; limit++) {
+  const exact = pdbLookup(cp, ep, sp);
+  if (exact <= PDB_DEPTH) {
+    if (exact > maxDepth) return null;
+    const path = [];
+    return pdbDescent(cp, ep, sp, exact, path) ? path : null;
+  }
+  for (let limit = Math.max(startLimit, PDB_DEPTH + 1); limit <= maxDepth; limit++) {
     const path = [];
     if (dfs2(cp, ep, sp, 0, limit, 6, path)) return path;
     if (nodesUsed > nodesLimit) return null;
@@ -434,11 +531,18 @@ function searchPhase2(cp, ep, sp, startLimit, maxDepth) {
 function dfs2(cp, ep, sp, depth, limit, prevFace, path) {
   if (++nodesUsed > nodesLimit) return false;
   if (cp === 0 && ep === 0 && sp === 0) return depth === limit;
-  // The pattern database only returns values up to 8, so it can only prune when fewer
-  // than 8 moves remain; skip its hash lookup otherwise.
+  const rem = limit - depth;
   let prune = Math.max(pruneCornerSlice[cp * 24 + sp], pruneEdgeSlice[ep * 24 + sp]);
-  if (prune > limit - depth) return false;
-  if (limit - depth < 8 && pdbLookup(cp, ep, sp) > limit - depth) return false;
+  if (prune > rem) return false;
+  // The pattern database only returns values up to PDB_DEPTH + 1, so it can only prune
+  // when at most PDB_DEPTH moves remain; skip its hash lookup otherwise. Inside that
+  // range an exact distance <= rem is finished by descent instead of search (a distance
+  // strictly below rem yields a solution shorter than the limit, which is only better).
+  if (rem <= PDB_DEPTH) {
+    const exact = pdbLookup(cp, ep, sp);
+    if (exact > rem) return false;
+    if (exact <= rem) return pdbDescent(cp, ep, sp, exact, path);
+  }
   if (depth === limit) return false;
   const next = NEXT2[prevFace];
   const cpm = cornerPermMove, epm = udEdgePermMove, spm = slicePermMove;
@@ -459,7 +563,7 @@ function dfs1(twist, flip, slice, depth, limit, prevFace, path, cb) {
   if (++nodesUsed > nodesLimit) return true; // budget out: stop enumerating
   let prune = Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice], pruneFlipTwist[flip * 2187 + twist]);
   if (prune > limit - depth) return false;
-  if (limit - depth < 7 && pdb1Lookup(twist, flip, slice) > limit - depth) return false;
+  if (limit - depth <= PDB1_DEPTH && pdb1Lookup(twist, flip, slice) > limit - depth) return false;
   if (depth === limit) {
     if (twist === 0 && flip === 0 && slice === SLICE_GOAL) return cb(path, depth);
     return false;
@@ -551,15 +655,17 @@ function solveView(cubie, nodeLimit, ub) {
 
   function emitCandidate(p, d) {
     // A phase-1 solution ending in a phase-2 move is dominated by its prefix.
-    if (d > 0 && IN_P2[p[d - 1]]) return;
+    if (d > 0 && IN_P2[p[d - 1]]) return false;
+    nodesUsed += 6; // charge the evaluation below against the budget
     const p1 = Array.from(p.subarray(0, d));
     const ev = evalCandidate(cubie, p1, d);
-    if (d + ev.lb2 >= best.len) return;
+    if (d + ev.lb2 >= best.len) return false;
     const key = (ev.cp * 40320 + ev.ep) * 24 + ev.sp;
     const prev = seen.get(key);
-    if (prev !== undefined && prev <= d) return;
+    if (prev !== undefined && prev <= d) return false;
     seen.set(key, d);
     heapPush({ p1, d1: d, cp: ev.cp, ep: ev.ep, sp: ev.sp, proven: ev.lb2 - 1, key: d + ev.lb2 });
+    return true;
   }
 
   // Enumerate phase-1 solutions of exactly depth d (at most capNodes search nodes),
@@ -567,14 +673,19 @@ function solveView(cubie, nodeLimit, ub) {
   // the cap; their early candidates are still tried by the drains between depths.
   // The heap is also drained periodically during enumeration, so a strong candidate
   // is tried as soon as it is found instead of after the whole depth completes.
+  // Enumeration of one depth stops after this many candidates reach the heap: past
+  // that point the depth's remaining solutions are almost never the ones that win,
+  // and the saved budget buys deeper phase-1 depths instead.
+  const DEPTH_CAND_CAP = 1200;
   function enumerateDepth(d, capNodes) {
     const savedLimit = nodesLimit;
     if (capNodes !== Infinity) nodesLimit = Math.min(nodesLimit, nodesUsed + capNodes);
     let sinceDrain = 0;
+    let pushed = 0;
     dfs1(twist, flip, slice, 0, d, 6, path, (p, dd) => {
-      emitCandidate(p, dd);
+      if (emitCandidate(p, dd)) pushed++;
       if (++sinceDrain >= 500) { sinceDrain = 0; drainHeap(50); }
-      return nodesUsed > nodesLimit || heap.length >= HEAP_CAP;
+      return nodesUsed > nodesLimit || heap.length >= HEAP_CAP || pushed >= DEPTH_CAND_CAP;
     });
     nodesLimit = savedLimit;
   }
@@ -613,7 +724,7 @@ function solveView(cubie, nodeLimit, ub) {
   // single-limit phase-2 searches (a failure raises the candidate's proven bound by one,
   // a success is exact), so they stay cheap, and heap order spends them on the most
   // promising candidates first.
-  const CHUNK_NODES = 6000000;
+  const CHUNK_NODES = 12000000;
   function drainHeap(maxTries) {
     let t = 0;
     while (heap.length > 0 && t < maxTries && nodesUsed <= nodesLimit && best.len > 14) {
@@ -667,26 +778,35 @@ function invertMoves(moves) {
 }
 
 // Node budgets per cube view (deterministic; calibrated so 10 cubes stay well inside
-// 60 s). Pass 1 solves every cube at PASS1_BUDGET per view; pass 2 re-solves the cubes
-// with the longest solutions at the larger pass-2 budgets, where extra search is most
-// likely to shorten them.
-const PASS1_BUDGET = 4000000;
-const PASS2_BUDGET_NORMAL = 24000000;
-const PASS2_BUDGET_INVERSE = 44000000;
-const PASS2_CUBES = 2;
+// 60 s). Each cube is tried in six views: the three axis choices, each also inverted.
+// Pass 1 solves every cube at PASS1_BUDGET per view; pass 2 re-solves the cubes with
+// the longest solutions at the larger pass-2 budget, where extra search is most likely
+// to shorten them.
+const PASS1_BUDGET = 1800000;
+const PASS2_BUDGET = 4500000;
+const PASS2_CUBES = 6;
 
-function solveCube(cubie, budgetNormal, budgetInverse, ubMoves) {
+function solveCube(cubie, budgetPerView, ubMoves, rotations) {
   if (isSolved(cubie)) return [];
-  const ub = ubMoves ? ubMoves.length : Infinity;
-  const best = budgetNormal > 0 ? solveView(cubie, budgetNormal, ub) : { moves: null, len: ub };
-  if (best.len > 14 && budgetInverse > 0) {
-    const invBest = solveView(inverseCubie(cubie), budgetInverse, best.len);
-    if (invBest.moves !== null && invBest.len < best.len) {
-      best.moves = invertMoves(invBest.moves);
-      best.len = invBest.len;
+  let bestMoves = ubMoves;
+  let bestLen = ubMoves ? ubMoves.length : Infinity;
+  for (const rotation of rotations) {
+    const rotated = rotation ? rotateCubie(cubie, rotation) : cubie;
+    for (const inverse of [false, true]) {
+      if (bestLen <= 14) break;
+      const view = inverse ? inverseCubie(rotated) : rotated;
+      const r = solveView(view, budgetPerView, bestLen);
+      if (r.moves !== null && r.len < bestLen) {
+        let mv = r.moves;
+        if (inverse) mv = invertMoves(mv);
+        if (rotation) mv = unrotateMoves(mv, rotation);
+        bestMoves = mv;
+        bestLen = r.len;
+      }
     }
+    if (bestLen <= 14) break;
   }
-  let moves = best.moves;
+  let moves = bestMoves;
   if (moves === null) moves = ubMoves;
   if (moves === null) moves = solveFirst(cubie);
   if (moves === null) return null;
@@ -719,18 +839,19 @@ for (const id of ids) {
 }
 const results = new Map();
 for (const id of ids) {
-  const moves = solveCube(cubes.get(id), PASS1_BUDGET, PASS1_BUDGET, null);
+  const moves = solveCube(cubes.get(id), PASS1_BUDGET, null, ROTATIONS);
   if (moves === null) throw new Error(`${id}: no solution found`);
   results.set(id, moves);
 }
 const byLenDesc = ids.slice().sort((a, b) => results.get(b).length - results.get(a).length || (a < b ? -1 : 1));
 for (let i = 0; i < Math.min(PASS2_CUBES, byLenDesc.length); i++) {
   const id = byLenDesc[i];
-  if (results.get(id).length <= 14) continue;
-  const moves = solveCube(cubes.get(id), PASS2_BUDGET_NORMAL, PASS2_BUDGET_INVERSE, results.get(id));
+  if (results.get(id).length <= 15) continue;
+  const moves = solveCube(cubes.get(id), PASS2_BUDGET, results.get(id), ROTATIONS);
   if (moves !== null && moves.length < results.get(id).length) results.set(id, moves);
 }
 for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), results.get(id).map(moveName).join(' ') + '\n');
 }
+
