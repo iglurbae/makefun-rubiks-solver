@@ -3,12 +3,26 @@
 // A two-phase (Kociemba-style) solver written from scratch: cubie model, coordinate move
 // tables and BFS pruning tables generated at startup, IDA* search in both phases. Phase 1
 // drives corner orientation, edge orientation and the UD-slice edges into the slice; phase 2
-// solves the remaining permutation with the 10 slice-preserving moves. The search keeps
-// improving on its first solution: it enumerates phase-1 solutions at increasing depths
-// (each solved optimally in phase 2), tries the inverse cube as a second view, and keeps the
-// shortest total. All budgets are node counts, never the clock, so two runs on the same set
-// write the same bytes. Every solution is verified against the cubie model before it is
-// written; a plain first-solution search is the fallback if improvement runs out of budget.
+// solves the remaining permutation with the 10 slice-preserving moves.
+//
+// v2 search strategy (v1 spent most of its node budget enumerating phase-1 solutions at
+// depth 12 and ran out of budget mid-depth, and it capped phase 1 at depth 12):
+//   - a third phase-1 pruning table (flip x twist) joins twist x slice and flip x slice,
+//     which roughly halves the phase-1 enumeration tree, so depths up to 12 now complete
+//     inside the budget instead of dying mid-depth;
+//   - phase-1 solutions ending in a phase-2 move are skipped (their prefix is already a
+//     phase-1 solution, enumerated at a shallower depth);
+//   - candidates up to depth 11 are collected, scored by their phase-2 lower bound (the
+//     pruning tables), and solved in phase 2 in that order, each only up to the depth that
+//     would strictly beat the incumbent, so promising candidates go first and the rest are
+//     pruned by the bound;
+//   - depths 13 to 16 are then enumerated with whatever budget remains: the shortest
+//     solutions of shallow scrambles often enter the subgroup first at those depths, with
+//     only a few phase-2 moves left, which a depth-12 cap can never reach.
+// The inverse cube is tried as a second view. All budgets are node counts, never the clock,
+// so two runs on the same set write the same bytes. Every solution is verified against the
+// cubie model before it is written; a plain first-solution search is the fallback if
+// improvement runs out of budget.
 //
 // I/O: reads /input/<id>/cube.txt (54-letter facelet string, faces U R F D L B) and writes
 // /output/<id>/solution.txt (space-separated moves, half-turn metric).
@@ -45,6 +59,18 @@ function applyMove(c, m) {
     c.cp = cp; c.co = co; c.ep = ep; c.eo = eo;
   }
   return c;
+}
+// The 18 moves as single permutations (the solved cube after the move), for allocation-free application.
+const MOVE_PERM = [];
+for (let m = 0; m < 18; m++) { const c = solvedCubie(); applyMove(c, m); MOVE_PERM.push(c); }
+const SCRATCH = { cp: new Array(8), co: new Array(8), ep: new Array(12), eo: new Array(12) };
+function applyFast(c, m) {
+  const p = MOVE_PERM[m];
+  const s = SCRATCH;
+  for (let i = 0; i < 8; i++) { const f = p.cp[i]; s.cp[i] = c.cp[f]; s.co[i] = (c.co[f] + p.co[i]) % 3; }
+  for (let i = 0; i < 12; i++) { const f = p.ep[i]; s.ep[i] = c.ep[f]; s.eo[i] = (c.eo[f] + p.eo[i]) % 2; }
+  for (let i = 0; i < 8; i++) { c.cp[i] = s.cp[i]; c.co[i] = s.co[i]; }
+  for (let i = 0; i < 12; i++) { c.ep[i] = s.ep[i]; c.eo[i] = s.eo[i]; }
 }
 function isSolved(c) {
   for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
@@ -168,8 +194,10 @@ function decodePerm(coord, n, out, offset, base) {
 
 // ---------------------------------------------------------------- tables
 const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U U2 U' D D2 D' R2 L2 F2 B2
+const IN_P2 = new Uint8Array(18);
+for (const m of P2_MOVES) IN_P2[m] = 1;
 let twistMove, flipMove, sliceMove, cornerPermMove, udEdgePermMove, slicePermMove;
-let pruneTwistSlice, pruneFlipSlice, pruneCornerSlice, pruneEdgeSlice;
+let pruneTwistSlice, pruneFlipSlice, pruneFlipTwist, pruneCornerSlice, pruneEdgeSlice;
 
 function buildMoveTables() {
   twistMove = new Uint16Array(2187 * 18);
@@ -235,8 +263,14 @@ function initTables() {
   for (let m = 0; m < 18; m++) all18.push(m);
   pruneTwistSlice = buildPrune(2187, 495, 0, SLICE_GOAL, all18, twistMove, sliceMove);
   pruneFlipSlice = buildPrune(2048, 495, 0, SLICE_GOAL, all18, flipMove, sliceMove);
+  pruneFlipTwist = buildPrune(2048, 2187, 0, 0, all18, flipMove, twistMove);
   pruneCornerSlice = buildPrune(40320, 24, 0, 0, P2_MOVES, cornerPermMove, slicePermMove);
   pruneEdgeSlice = buildPrune(40320, 24, 0, 0, P2_MOVES, udEdgePermMove, slicePermMove);
+}
+
+// Phase-1 distance lower bound (max of the three projection tables).
+function dist1(twist, flip, slice) {
+  return Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice], pruneFlipTwist[flip * 2187 + twist]);
 }
 
 // ---------------------------------------------------------------- search
@@ -244,62 +278,72 @@ function oppFace(f) { return f < 3 ? f + 3 : f - 3; }
 // Skip a move that repeats the previous face, or that turns the opposite face in the
 // non-canonical order (opposite turns commute, so one order is enough).
 function moveAllowed(face, prevFace) {
-  if (prevFace < 0) return true;
+  if (prevFace < 0 || prevFace === 6) return true;
   if (face === prevFace) return false;
   if (face === oppFace(prevFace) && face < prevFace) return false;
   return true;
 }
+// Moves allowed after a previous face (index 6 = no previous move), precomputed so the
+// inner loops never test moveAllowed. NEXT2 holds indices into P2_MOVES.
+const NEXT1 = [];
+const NEXT2 = [];
+for (let last = 0; last < 7; last++) {
+  const a = [];
+  for (let m = 0; m < 18; m++) if (moveAllowed((m / 3) | 0, last)) a.push(m);
+  NEXT1.push(Int8Array.from(a));
+  const b = [];
+  for (let i = 0; i < 10; i++) if (moveAllowed((P2_MOVES[i] / 3) | 0, last)) b.push(i);
+  NEXT2.push(Int8Array.from(b));
+}
 
-const budget = { used: 0, limit: 0 };
-function spend() { budget.used++; return budget.used <= budget.limit; }
+let nodesUsed = 0;
+let nodesLimit = 0;
 
-// Phase 2: IDA* over the 10 slice-preserving moves. Returns move list or null.
+// Phase 2: IDA* over the 10 slice-preserving moves. Returns the move list or null.
 function searchPhase2(cp, ep, sp, maxDepth) {
   const lb = Math.max(pruneCornerSlice[cp * 24 + sp], pruneEdgeSlice[ep * 24 + sp]);
   for (let limit = lb; limit <= maxDepth; limit++) {
     const path = [];
-    if (dfs2(cp, ep, sp, 0, limit, -1, path)) return path.slice();
-    if (budget.used > budget.limit) return null;
+    if (dfs2(cp, ep, sp, 0, limit, 6, path)) return path;
+    if (nodesUsed > nodesLimit) return null;
   }
   return null;
 }
 function dfs2(cp, ep, sp, depth, limit, prevFace, path) {
-  if (!spend()) return false;
+  if (++nodesUsed > nodesLimit) return false;
   const prune = Math.max(pruneCornerSlice[cp * 24 + sp], pruneEdgeSlice[ep * 24 + sp]);
   if (prune > limit - depth) return false;
   if (depth === limit) return cp === 0 && ep === 0 && sp === 0;
-  for (let i = 0; i < 10; i++) {
+  const next = NEXT2[prevFace];
+  const cpm = cornerPermMove, epm = udEdgePermMove, spm = slicePermMove;
+  const cp10 = cp * 10, ep10 = ep * 10, sp10 = sp * 10;
+  for (let k = 0; k < next.length; k++) {
+    const i = next[k];
     const m = P2_MOVES[i];
-    const face = (m / 3) | 0;
-    if (!moveAllowed(face, prevFace)) continue;
     path.push(m);
-    if (dfs2(cornerPermMove[cp * 10 + i], udEdgePermMove[ep * 10 + i], slicePermMove[sp * 10 + i], depth + 1, limit, face, path)) return true;
+    if (dfs2(cpm[cp10 + i], epm[ep10 + i], spm[sp10 + i], depth + 1, limit, (m / 3) | 0, path)) return true;
     path.pop();
-    if (budget.used > budget.limit) return false;
+    if (nodesUsed > nodesLimit) return false;
   }
   return false;
 }
 
-// Phase 1: enumerate solutions of exactly `limit` moves; cb(moves) returns true to stop early.
-function searchPhase1(twist, flip, slice, limit, cb) {
-  const path = [];
-  return dfs1(twist, flip, slice, 0, limit, -1, path, cb);
-}
+// Phase 1: enumerate solutions of exactly `limit` moves; cb(path, depth) returns true to stop early.
 function dfs1(twist, flip, slice, depth, limit, prevFace, path, cb) {
-  if (!spend()) return true; // budget out: stop enumerating
-  const prune = Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice]);
+  if (++nodesUsed > nodesLimit) return true; // budget out: stop enumerating
+  const prune = Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice], pruneFlipTwist[flip * 2187 + twist]);
   if (prune > limit - depth) return false;
   if (depth === limit) {
-    if (twist === 0 && flip === 0 && slice === SLICE_GOAL) return cb(path.slice());
+    if (twist === 0 && flip === 0 && slice === SLICE_GOAL) return cb(path, depth);
     return false;
   }
-  for (let m = 0; m < 18; m++) {
-    const face = (m / 3) | 0;
-    if (!moveAllowed(face, prevFace)) continue;
-    path.push(m);
-    const stop = dfs1(twistMove[twist * 18 + m], flipMove[flip * 18 + m], sliceMove[slice * 18 + m], depth + 1, limit, face, path, cb);
-    path.pop();
-    if (stop) return true;
+  const next = NEXT1[prevFace];
+  const tm = twistMove, fm = flipMove, sm = sliceMove;
+  const t18 = twist * 18, f18 = flip * 18, s18 = slice * 18;
+  for (let k = 0; k < next.length; k++) {
+    const m = next[k];
+    path[depth] = m;
+    if (dfs1(tm[t18 + m], fm[f18 + m], sm[s18 + m], depth + 1, limit, (m / 3) | 0, path, cb)) return true;
   }
   return false;
 }
@@ -321,48 +365,123 @@ function simplify(moves) {
   return out;
 }
 
-function solveView(cubie, nodeLimit, best) {
-  budget.used = 0;
-  budget.limit = nodeLimit;
+// Phase-2 coordinates and lower bound of the cube reached by a phase-1 solution.
+const WORK = solvedCubie();
+function evalCandidate(cubie, p1, d1) {
+  for (let i = 0; i < 8; i++) { WORK.cp[i] = cubie.cp[i]; WORK.co[i] = cubie.co[i]; }
+  for (let i = 0; i < 12; i++) { WORK.ep[i] = cubie.ep[i]; WORK.eo[i] = cubie.eo[i]; }
+  for (let i = 0; i < d1; i++) applyFast(WORK, p1[i]);
+  const cp = cornerPermCoord(WORK.cp);
+  const ep = udEdgePermCoord(WORK.ep);
+  const sp = slicePermCoord(WORK.ep);
+  const lb2 = Math.max(pruneCornerSlice[cp * 24 + sp], pruneEdgeSlice[ep * 24 + sp]);
+  return { cp, ep, sp, lb2 };
+}
+
+function solveView(cubie, nodeLimit, ub) {
+  nodesUsed = 0;
+  nodesLimit = nodeLimit;
   const twist = twistCoord(cubie.co);
   const flip = flipCoord(cubie.eo);
   const slice = sliceCoord(cubie.ep);
-  const lb1 = Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice]);
-  for (let d1 = lb1; d1 <= 12 && d1 < best.len; d1++) {
-    searchPhase1(twist, flip, slice, d1, (p1) => {
-      const mid = cloneCubie(cubie);
-      for (const m of p1) applyMove(mid, m);
-      const cp = cornerPermCoord(mid.cp);
-      const ep = udEdgePermCoord(mid.ep);
-      const sp = slicePermCoord(mid.ep);
-      const maxD2 = best.len === Infinity ? 20 : best.len - d1;
-      if (maxD2 < 0) return false;
-      const p2 = searchPhase2(cp, ep, sp, maxD2);
-      if (p2 !== null) {
-        const total = simplify(p1.concat(p2));
-        if (total.length < best.len) { best.moves = total; best.len = total.length; }
+  const lb1 = dist1(twist, flip, slice);
+  const best = { moves: null, len: ub };
+  const path = new Int8Array(17);
+  const seen = new Map(); // phase-2 state key -> shortest phase-1 depth evaluated for it
+  const cands = [];
+
+  function addCand(p1, d1) {
+    if (d1 > 0 && IN_P2[p1[d1 - 1]]) return;
+    const ev = evalCandidate(cubie, p1, d1);
+    const tot = d1 + ev.lb2;
+    if (tot >= best.len) return;
+    const key = (ev.cp * 40320 + ev.ep) * 24 + ev.sp;
+    const prev = seen.get(key);
+    if (prev !== undefined && prev <= d1) return;
+    seen.set(key, d1);
+    cands.push({ p1, d1, cp: ev.cp, ep: ev.ep, sp: ev.sp, tot });
+  }
+  function tryCandidate(p1, d1, ev) {
+    const maxD2 = best.len === Infinity ? 20 : best.len - d1 - 1;
+    if (maxD2 < 0) return;
+    const p2 = searchPhase2(ev.cp, ev.ep, ev.sp, maxD2);
+    if (p2 !== null) {
+      const total = simplify(p1.concat(p2));
+      if (total.length < best.len) { best.moves = total; best.len = total.length; }
+    }
+  }
+  // Enumerate one phase-1 depth, trying each candidate in phase 2 at once.
+  function enumerateDepth(d1) {
+    dfs1(twist, flip, slice, 0, d1, 6, path, (p, d) => {
+      if (d > 0 && IN_P2[p[d - 1]]) return false;
+      const p1 = Array.from(p.subarray(0, d));
+      const ev = evalCandidate(cubie, p1, d);
+      if (d + ev.lb2 < best.len) {
+        const key = (ev.cp * 40320 + ev.ep) * 24 + ev.sp;
+        const prev = seen.get(key);
+        if (prev === undefined || prev > d) {
+          seen.set(key, d);
+          tryCandidate(p1, d, ev);
+        }
       }
-      return best.len <= 14; // 14 or under scores full marks at any par (par >= 14)
+      return best.len <= 14 || nodesUsed > nodesLimit;
     });
-    if (best.len <= 14 || budget.used > budget.limit) break;
+  }
+
+  // A. First solution, to set an upper bound (only when none is known yet).
+  if (ub === Infinity) {
+    let foundFirst = false;
+    for (let d1 = lb1; d1 <= 12 && !foundFirst && best.len > 14; d1++) {
+      dfs1(twist, flip, slice, 0, d1, 6, path, (p, d) => {
+        const p1 = Array.from(p.subarray(0, d));
+        const ev = evalCandidate(cubie, p1, d);
+        const before = best.len;
+        tryCandidate(p1, d, ev);
+        if (best.len < before) { foundFirst = true; return true; }
+        return nodesUsed > nodesLimit;
+      });
+      if (nodesUsed > nodesLimit) break;
+    }
+  }
+
+  // B. Collect candidates up to depth 11, then solve them cheapest-bound first.
+  for (let d1 = lb1; d1 <= 11 && best.len > 14; d1++) {
+    dfs1(twist, flip, slice, 0, d1, 6, path, (p, d) => {
+      addCand(Array.from(p.subarray(0, d)), d);
+      return nodesUsed > nodesLimit;
+    });
+    if (nodesUsed > nodesLimit) break;
+  }
+  cands.sort((a, b) => a.tot - b.tot);
+  for (const cand of cands) {
+    if (best.len <= 14 || nodesUsed > nodesLimit) break;
+    if (cand.tot >= best.len) break;
+    tryCandidate(cand.p1, cand.d1, cand);
+  }
+
+  // C. Depth 12, then deeper phase-1 depths with the remaining budget.
+  for (let d1 = 12; d1 <= 16 && best.len > 14 && nodesUsed <= nodesLimit; d1++) {
+    if (d1 < lb1) continue;
+    enumerateDepth(d1);
   }
   return best;
 }
 
 // Plain first-solution search, used only if the improving search somehow found nothing.
 function solveFirst(cubie) {
-  budget.used = 0;
-  budget.limit = 200000000;
+  nodesUsed = 0;
+  nodesLimit = 200000000;
   const twist = twistCoord(cubie.co);
   const flip = flipCoord(cubie.eo);
   const slice = sliceCoord(cubie.ep);
-  const lb1 = Math.max(pruneTwistSlice[twist * 495 + slice], pruneFlipSlice[flip * 495 + slice]);
+  const lb1 = dist1(twist, flip, slice);
   let found = null;
+  const path = new Int8Array(17);
   for (let d1 = lb1; d1 <= 12 && found === null; d1++) {
-    searchPhase1(twist, flip, slice, d1, (p1) => {
-      const mid = cloneCubie(cubie);
-      for (const m of p1) applyMove(mid, m);
-      const p2 = searchPhase2(cornerPermCoord(mid.cp), udEdgePermCoord(mid.ep), slicePermCoord(mid.ep), 20);
+    dfs1(twist, flip, slice, 0, d1, 6, path, (p, d) => {
+      const p1 = Array.from(p.subarray(0, d));
+      const ev = evalCandidate(cubie, p1, d);
+      const p2 = searchPhase2(ev.cp, ev.ep, ev.sp, 20);
       if (p2 !== null) { found = simplify(p1.concat(p2)); return true; }
       return false;
     });
@@ -382,15 +501,13 @@ function invertMoves(moves) {
 }
 
 // Node budget per cube view (deterministic; calibrated so 10 cubes stay well inside 60 s).
-const VIEW_BUDGET = 12000000;
+const VIEW_BUDGET = 14000000;
 
 function solveCube(cubie) {
   if (isSolved(cubie)) return [];
-  const best = { moves: null, len: Infinity };
-  solveView(cubie, VIEW_BUDGET, best);
+  const best = solveView(cubie, VIEW_BUDGET, Infinity);
   if (best.len > 14) {
-    const invBest = { moves: null, len: best.len };
-    solveView(inverseCubie(cubie), VIEW_BUDGET, invBest);
+    const invBest = solveView(inverseCubie(cubie), VIEW_BUDGET, best.len);
     if (invBest.moves !== null && invBest.len < best.len) {
       best.moves = invertMoves(invBest.moves);
       best.len = invBest.len;
