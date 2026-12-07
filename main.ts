@@ -806,7 +806,7 @@ function invertMoves(moves) {
 const PASS1_BUDGET = 1800000;
 const PASS1_MAX_DEPTH = 11; // pass 1 stops at depth 11: its depth-12 partial walk
 // would be re-enumerated from scratch by pass 2, so the nodes are spent there.
-const PASS2_BUDGET = 6000000;
+const PASS2_BUDGET = 5000000;
 const PASS2_CUBES = 10;
 const PASS2_VIEWS = 6;
 
