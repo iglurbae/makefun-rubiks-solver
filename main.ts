@@ -5,17 +5,20 @@
 // drives corner orientation, edge orientation and the UD-slice edges into the slice; phase 2
 // solves the remaining permutation with the 10 slice-preserving moves.
 //
-// v5 adds to v4: pass 2 resumes each view instead of restarting it. The search
-// state of every view (completed phase-1 depths, deduplicated candidates) is kept
-// in VIEW_CACHE across passes, so pass 2 starts enumerating at the first depth
-// pass 1 did not finish instead of re-enumerating depths it already drained -
-// v4 spent pass 2's whole budget re-doing that work and found almost nothing new
-// for it. Pass 1 also stops its improvement loop at depth 11: its depth-12
-// partial walk would be re-enumerated from scratch by pass 2 anyway, so those
-// nodes are spent in pass 2, which completes depth 12 in every view and starts
-// depth 13 (depths 14+ cost an order more per level for no observed win).
-// Each view records its best candidate key (the lower bound on what it can
-// reach) so pass 2 can prefer the most promising views when it must choose.
+// v6 adds to v5: a pass 3 that spends the remaining headroom on the weakest cubes
+// only (length >= 20 after pass 2), resuming each view from the first phase-1
+// depth pass 2 did not finish via VIEW_CACHE. (A bigger pass-2 budget alone was
+// tried first - 9M nodes per view, completing phase-1 depth 12 in every view and
+// walking further into depth 13 - and found nothing new on the practice set in
+// ~34 s of extra search, so pass 2 stays at 5M and the extra budget goes to the
+// two worst cubes at 20M per view instead, where a depth-12 candidate only needs
+// a phase-2 lower bound of 7 to improve a 20-move incumbent, against 6 for a
+// 19-move one. A bigger phase-1 pattern database (depth 7: 13.2M triples) was
+// also tried and reverted: it cost ~18 s of startup for no new candidate, and a
+// bigger phase-2 database cannot help either, since the candidate key is already
+// the tightest lower bound - a candidate that could improve is never rejected
+// by it, so the only way to find more is to enumerate more of the depth-12/13
+// tree on the cubes with the most room left.)
 //
 // v3 search strategy (v2 spent ~99% of its node budget re-enumerating phase-1 depths in
 // three separate passes and trying candidates in enumeration order, so doubling the budget
@@ -37,11 +40,12 @@
 //   - phase 1 gets the same treatment: a pattern database of exact phase-1 distances for
 //     every coordinate triple within 6 moves of the subgroup (1.14M triples) prunes the
 //     enumeration tree exactly in its last levels, where most nodes live.
-// Solving runs in two passes: every cube at a small uniform budget first, then the
-// cubes with the longest solutions again at a larger budget. All budgets are node
-// counts, never the clock, so two runs on the same set write the same bytes. Every
-// solution is verified against the cubie model before it is written; a plain
-// first-solution search is the fallback if improvement runs out of budget.
+// Solving runs in three passes: every cube at a small uniform budget first, then
+// the cubes with the longest solutions again at a larger budget, then the weakest
+// cubes only at a final budget. All budgets are node counts, never the clock, so
+// two runs on the same set write the same bytes. Every solution is verified
+// against the cubie model before it is written; a plain first-solution search is
+// the fallback if improvement runs out of budget.
 //
 // I/O: reads /input/<id>/cube.txt (54-letter facelet string, faces U R F D L B) and writes
 // /output/<id>/solution.txt (space-separated moves, half-turn metric).
@@ -809,6 +813,17 @@ const PASS1_MAX_DEPTH = 11; // pass 1 stops at depth 11: its depth-12 partial wa
 const PASS2_BUDGET = 5000000;
 const PASS2_CUBES = 10;
 const PASS2_VIEWS = 6;
+// Pass 3 spends the remaining headroom on the weakest cubes only (length >= 20
+// after pass 2), resuming each view where pass 2 left it. Its per-view budget is
+// four times pass 2's, so the walk continues well past pass 2's abort point:
+// views whose depth 12 completed in pass 2 start at depth 13 directly, and views
+// whose depth 12 did not complete get the budget to finish it. At most the two
+// longest cubes get a pass 3, so its cost is bounded no matter how weak the set
+// is (a set where every cube is weak must not blow the 60 s wall).
+const PASS3_BUDGET = 20000000;
+const PASS3_CUBES = 2;
+const PASS3_MIN_LEN = 20;
+const PASS3_MAX_DEPTH = 13;
 
 function solveCube(cubeId, cubie, budgetPerView, ubMoves, rotations, onlyViews, maxDepth) {
   if (isSolved(cubie)) return [];
@@ -873,23 +888,35 @@ for (const id of ids) {
   if (moves === null) throw new Error(`${id}: no solution found`);
   results.set(id, moves);
 }
-const byLenDesc = ids.slice().sort((a, b) => results.get(b).length - results.get(a).length || (a < b ? -1 : 1));
-for (let i = 0; i < Math.min(PASS2_CUBES, byLenDesc.length); i++) {
-  const id = byLenDesc[i];
-  if (results.get(id).length <= 15) continue;
-  // The two most promising views of this cube from pass 1: lowest best candidate
-  // key (the lower bound on what the view can reach), then best solution found.
-  const views = [];
-  for (const [key, st] of VIEW_CACHE) {
-    if (!key.startsWith(id + '|')) continue;
-    const [, rot, inv] = key.split('|');
-    views.push({ v: [Number(rot), inv === '1'], key: st.bestKey, local: st.localBest });
+// One improvement pass over the given cubes (longest first): re-solve each cube
+// whose solution is at least minLen moves, in its most promising views first
+// (lowest best candidate key, then best solution found), resuming each view from
+// the first phase-1 depth it has not finished via VIEW_CACHE. Only a strictly
+// shorter solution replaces the incumbent.
+function improvementPass(cubeIds, budgetPerView, maxDepth, minLen) {
+  for (const id of cubeIds) {
+    if (results.get(id).length < minLen) continue;
+    // The two most promising views of this cube from earlier passes: lowest best
+    // candidate key (the lower bound on what the view can reach), then best
+    // solution found.
+    const views = [];
+    for (const [key, st] of VIEW_CACHE) {
+      if (!key.startsWith(id + '|')) continue;
+      const [, rot, inv] = key.split('|');
+      views.push({ v: [Number(rot), inv === '1'], key: st.bestKey, local: st.localBest });
+    }
+    views.sort((a, b) => (a.key - b.key) || (a.local - b.local) || (a.v[0] - b.v[0]) || ((a.v[1] ? 1 : 0) - (b.v[1] ? 1 : 0)));
+    const onlyViews = views.slice(0, PASS2_VIEWS).map((w) => w.v);
+    const moves = solveCube(id, cubes.get(id), budgetPerView, results.get(id), ROTATIONS, onlyViews, maxDepth);
+    if (moves !== null && moves.length < results.get(id).length) results.set(id, moves);
   }
-  views.sort((a, b) => (a.key - b.key) || (a.local - b.local) || (a.v[0] - b.v[0]) || ((a.v[1] ? 1 : 0) - (b.v[1] ? 1 : 0)));
-  const onlyViews = views.slice(0, PASS2_VIEWS).map((w) => w.v);
-  const moves = solveCube(id, cubes.get(id), PASS2_BUDGET, results.get(id), ROTATIONS, onlyViews, 13);
-  if (moves !== null && moves.length < results.get(id).length) results.set(id, moves);
 }
+
+const byLenDesc = ids.slice().sort((a, b) => results.get(b).length - results.get(a).length || (a < b ? -1 : 1));
+improvementPass(byLenDesc.slice(0, PASS2_CUBES), PASS2_BUDGET, 13, 16);
+// Re-rank after pass 2: pass 3 goes to the two cubes that are longest now.
+const byLenDesc2 = ids.slice().sort((a, b) => results.get(b).length - results.get(a).length || (a < b ? -1 : 1));
+improvementPass(byLenDesc2.slice(0, PASS3_CUBES), PASS3_BUDGET, PASS3_MAX_DEPTH, PASS3_MIN_LEN);
 for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), results.get(id).map(moveName).join(' ') + '\n');
