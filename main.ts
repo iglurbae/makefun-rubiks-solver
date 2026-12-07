@@ -5,12 +5,17 @@
 // drives corner orientation, edge orientation and the UD-slice edges into the slice; phase 2
 // solves the remaining permutation with the 10 slice-preserving moves.
 //
-// v4 adds to v3: phase-2 states inside the pattern database are finished by exact
-// guided descent instead of IDA* search; candidate evaluation is charged to the node
-// budget and each phase-1 depth stops enumerating after a bounded number of candidates
-// reach the heap; and every cube is tried in six views - the two-phase decomposition
-// about each of the three axes (whole-cube rotations, derived geometrically from the
-// cubie tables), each also inverted - keeping the shortest solution found.
+// v5 adds to v4: pass 2 resumes each view instead of restarting it. The search
+// state of every view (completed phase-1 depths, deduplicated candidates) is kept
+// in VIEW_CACHE across passes, so pass 2 starts enumerating at the first depth
+// pass 1 did not finish instead of re-enumerating depths it already drained -
+// v4 spent pass 2's whole budget re-doing that work and found almost nothing new
+// for it. Pass 1 also stops its improvement loop at depth 11: its depth-12
+// partial walk would be re-enumerated from scratch by pass 2 anyway, so those
+// nodes are spent in pass 2, which completes depth 12 in every view and starts
+// depth 13 (depths 14+ cost an order more per level for no observed win).
+// Each view records its best candidate key (the lower bound on what it can
+// reach) so pass 2 can prefer the most promising views when it must choose.
 //
 // v3 search strategy (v2 spent ~99% of its node budget re-enumerating phase-1 depths in
 // three separate passes and trying candidates in enumeration order, so doubling the budget
@@ -610,15 +615,24 @@ function evalCandidate(cubie, p1, d1) {
 
 const HEAP_CAP = 300000;
 
-function solveView(cubie, nodeLimit, ub) {
+// Per-view search state carried from pass 1 to pass 2 of the same cube, so the
+// second pass resumes at the first phase-1 depth the first pass did not finish
+// instead of re-enumerating (and re-trying) depths it already drained. v4 spent
+// pass 2 re-doing depths <= 12 and found almost nothing new for it.
+const VIEW_CACHE = new Map();
+
+function solveView(cubie, nodeLimit, ub, state, maxDepth) {
   nodesUsed = 0;
   nodesLimit = nodeLimit;
   const twist = twistCoord(cubie.co);
   const flip = flipCoord(cubie.eo);
   const slice = sliceCoord(cubie.ep);
   const lb1 = dist1(twist, flip, slice);
+  if (state.completedUpTo === undefined) state.completedUpTo = lb1 - 1;
+  if (state.localBest === undefined) state.localBest = Infinity;
+  if (state.bestKey === undefined) state.bestKey = Infinity;
   const best = { moves: null, len: ub };
-  const seen = new Map(); // phase-2 state key -> smallest phase-1 depth stored for it
+  const seen = state.seen; // phase-2 state key -> smallest phase-1 depth stored for it
   const heap = []; // candidates by key = d1 + proven + 1 (next total length to try)
   let enumeratedUpTo = lb1 - 1;
 
@@ -659,6 +673,7 @@ function solveView(cubie, nodeLimit, ub) {
     nodesUsed += 6; // charge the evaluation below against the budget
     const p1 = Array.from(p.subarray(0, d));
     const ev = evalCandidate(cubie, p1, d);
+    if (d + ev.lb2 < state.bestKey) state.bestKey = d + ev.lb2;
     if (d + ev.lb2 >= best.len) return false;
     const key = (ev.cp * 40320 + ev.ep) * 24 + ev.sp;
     const prev = seen.get(key);
@@ -682,12 +697,17 @@ function solveView(cubie, nodeLimit, ub) {
     if (capNodes !== Infinity) nodesLimit = Math.min(nodesLimit, nodesUsed + capNodes);
     let sinceDrain = 0;
     let pushed = 0;
-    dfs1(twist, flip, slice, 0, d, 6, path, (p, dd) => {
+    // dfs1 returns false only when the whole tree was walked: that depth is then
+    // fully enumerated and the next pass can skip it. A true return (budget out,
+    // candidate cap, heap cap) leaves the depth unfinished.
+    const done = !dfs1(twist, flip, slice, 0, d, 6, path, (p, dd) => {
       if (emitCandidate(p, dd)) pushed++;
       if (++sinceDrain >= 500) { sinceDrain = 0; drainHeap(50); }
       return nodesUsed > nodesLimit || heap.length >= HEAP_CAP || pushed >= DEPTH_CAND_CAP;
     });
     nodesLimit = savedLimit;
+    if (done && d > state.completedUpTo) state.completedUpTo = d;
+    return done;
   }
 
   // Try one candidate in phase 2 up to maxD2. Returns 'ok', 'fail' (proven: distance
@@ -697,6 +717,7 @@ function solveView(cubie, nodeLimit, ub) {
     if (p2 !== null) {
       const total = simplify(cand.p1.concat(p2));
       if (total.length < best.len) { best.moves = total; best.len = total.length; }
+      if (total.length < state.localBest) state.localBest = total.length;
       return 'ok';
     }
     if (nodesUsed > nodesLimit) return 'budget';
@@ -736,7 +757,7 @@ function solveView(cubie, nodeLimit, ub) {
       if (status === 'fail' && cand.key < best.len) heapPush(cand);
     }
   }
-  for (let d1 = enumeratedUpTo + 1; d1 <= 16 && best.len > 14 && nodesUsed <= nodesLimit; d1++) {
+  for (let d1 = Math.max(enumeratedUpTo, state.completedUpTo) + 1; d1 <= maxDepth && best.len > 14 && nodesUsed <= nodesLimit; d1++) {
     enumerateDepth(d1, d1 <= 13 ? Infinity : CHUNK_NODES);
     enumeratedUpTo = d1;
     drainHeap(Infinity);
@@ -783,19 +804,27 @@ function invertMoves(moves) {
 // the longest solutions at the larger pass-2 budget, where extra search is most likely
 // to shorten them.
 const PASS1_BUDGET = 1800000;
-const PASS2_BUDGET = 4500000;
-const PASS2_CUBES = 6;
+const PASS1_MAX_DEPTH = 11; // pass 1 stops at depth 11: its depth-12 partial walk
+// would be re-enumerated from scratch by pass 2, so the nodes are spent there.
+const PASS2_BUDGET = 6000000;
+const PASS2_CUBES = 10;
+const PASS2_VIEWS = 6;
 
-function solveCube(cubie, budgetPerView, ubMoves, rotations) {
+function solveCube(cubeId, cubie, budgetPerView, ubMoves, rotations, onlyViews, maxDepth) {
   if (isSolved(cubie)) return [];
   let bestMoves = ubMoves;
   let bestLen = ubMoves ? ubMoves.length : Infinity;
+  let rotIdx = 0;
   for (const rotation of rotations) {
     const rotated = rotation ? rotateCubie(cubie, rotation) : cubie;
     for (const inverse of [false, true]) {
       if (bestLen <= 14) break;
+      if (onlyViews && !onlyViews.some((v) => v[0] === rotIdx && v[1] === inverse)) { continue; }
       const view = inverse ? inverseCubie(rotated) : rotated;
-      const r = solveView(view, budgetPerView, bestLen);
+      const viewKey = `${cubeId}|${rotIdx}|${inverse ? 1 : 0}`;
+      let state = VIEW_CACHE.get(viewKey);
+      if (!state) { state = { completedUpTo: undefined, seen: new Map() }; VIEW_CACHE.set(viewKey, state); }
+      const r = solveView(view, budgetPerView, bestLen, state, maxDepth);
       if (r.moves !== null && r.len < bestLen) {
         let mv = r.moves;
         if (inverse) mv = invertMoves(mv);
@@ -805,6 +834,7 @@ function solveCube(cubie, budgetPerView, ubMoves, rotations) {
       }
     }
     if (bestLen <= 14) break;
+    rotIdx++;
   }
   let moves = bestMoves;
   if (moves === null) moves = ubMoves;
@@ -839,7 +869,7 @@ for (const id of ids) {
 }
 const results = new Map();
 for (const id of ids) {
-  const moves = solveCube(cubes.get(id), PASS1_BUDGET, null, ROTATIONS);
+  const moves = solveCube(id, cubes.get(id), PASS1_BUDGET, null, ROTATIONS, null, PASS1_MAX_DEPTH);
   if (moves === null) throw new Error(`${id}: no solution found`);
   results.set(id, moves);
 }
@@ -847,7 +877,17 @@ const byLenDesc = ids.slice().sort((a, b) => results.get(b).length - results.get
 for (let i = 0; i < Math.min(PASS2_CUBES, byLenDesc.length); i++) {
   const id = byLenDesc[i];
   if (results.get(id).length <= 15) continue;
-  const moves = solveCube(cubes.get(id), PASS2_BUDGET, results.get(id), ROTATIONS);
+  // The two most promising views of this cube from pass 1: lowest best candidate
+  // key (the lower bound on what the view can reach), then best solution found.
+  const views = [];
+  for (const [key, st] of VIEW_CACHE) {
+    if (!key.startsWith(id + '|')) continue;
+    const [, rot, inv] = key.split('|');
+    views.push({ v: [Number(rot), inv === '1'], key: st.bestKey, local: st.localBest });
+  }
+  views.sort((a, b) => (a.key - b.key) || (a.local - b.local) || (a.v[0] - b.v[0]) || ((a.v[1] ? 1 : 0) - (b.v[1] ? 1 : 0)));
+  const onlyViews = views.slice(0, PASS2_VIEWS).map((w) => w.v);
+  const moves = solveCube(id, cubes.get(id), PASS2_BUDGET, results.get(id), ROTATIONS, onlyViews, 13);
   if (moves !== null && moves.length < results.get(id).length) results.set(id, moves);
 }
 for (const id of ids) {
